@@ -36,8 +36,7 @@
       setDoc,
       deleteDoc,
       onSnapshot,
-      collection,
-      deleteField
+      collection
     } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     window.__cloudBridge = null;
@@ -47,7 +46,7 @@
         const firebaseConfig = window.CUSTOM_FIREBASE_CONFIG;
         if (!firebaseConfig || !firebaseConfig.apiKey) return;
 
-        // Base de datos oficial de producción (mantiene intacto todo lo cargado por los docentes)
+        // Base de datos de Producción (Planillon-Pendientes)
         const appId = 'paa-cee-2026-27';
         const app = initializeApp(firebaseConfig);
         const auth = getAuth(app);
@@ -61,8 +60,13 @@
         await signInAnonymously(auth);
 
         const recordsCol = collection(db, 'artifacts', appId, 'public', 'data', 'paa_records');
-        const metaDoc = doc(db, 'artifacts', appId, 'public', 'data', 'paa_meta', 'config');
+        const spacesCol = collection(db, 'artifacts', appId, 'public', 'data', 'paa_spaces');
+        const legacyMetaDoc = doc(db, 'artifacts', appId, 'public', 'data', 'paa_meta', 'config');
         const rostersDoc = doc(db, 'artifacts', appId, 'public', 'data', 'paa_meta', 'rosters');
+
+        function safeSpaceDocId(spaceKey) {
+          return String(spaceKey || '').replace(/[\/\\.#$\[\]]/g, '_');
+        }
 
         window.__cloudBridge = {
           ready: true,
@@ -75,22 +79,19 @@
             if (!recordId) return;
             await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'paa_records', recordId));
           },
-          async saveMeta(planes, fechasClases, courseConfigs) {
-            // Merge seguro: actualiza solo las claves tocadas por este usuario y borra con deleteField() únicamente las marcadas con '__DELETED__'
-            const buildPatch = (obj) => {
-              const out = {};
-              Object.entries(obj || {}).forEach(([k, v]) => {
-                if (v === '__DELETED__') out[k] = deleteField();
-                else if (v !== null && v !== undefined) out[k] = JSON.parse(JSON.stringify(v));
-              });
-              return out;
-            };
-            await setDoc(metaDoc, {
-              planes: buildPatch(planes),
-              fechasClases: buildPatch(fechasClases),
-              courseConfigs: buildPatch(courseConfigs),
+          async saveSpace(spaceKey, spacePayload) {
+            if (!spaceKey) return;
+            const docId = safeSpaceDocId(spaceKey);
+            await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'paa_spaces', docId), {
+              spaceKey,
+              ...JSON.parse(JSON.stringify(spacePayload)),
               updatedAt: Date.now()
             }, { merge: true });
+          },
+          async deleteSpace(spaceKey) {
+            if (!spaceKey) return;
+            const docId = safeSpaceDocId(spaceKey);
+            await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'paa_spaces', docId));
           },
           async saveRosters(rosters, docentesEmails) {
             await setDoc(rostersDoc, {
@@ -101,6 +102,7 @@
           }
         };
 
+        // 1. Escucha en tiempo real de estudiantes (1 documento por alumno)
         onSnapshot(recordsCol, { includeMetadataChanges: true }, (snap) => {
           const liveRecords = [];
           snap.forEach((d) => liveRecords.push(d.data()));
@@ -116,12 +118,26 @@
           if (typeof window.updateCloudSyncBadge === 'function') window.updateCloudSyncBadge('error');
         });
 
-        onSnapshot(metaDoc, (snap) => {
-          if (snap.exists() && typeof window.onCloudMetaSnapshot === 'function') {
-            window.onCloudMetaSnapshot(snap.data());
+        // 2. Escucha en tiempo real de espacios/cursos (1 documento individual por curso/materia)
+        onSnapshot(spacesCol, (snap) => {
+          const spacesMap = {};
+          snap.forEach((d) => {
+            const data = d.data();
+            if (data && data.spaceKey) spacesMap[data.spaceKey] = data;
+          });
+          if (typeof window.onCloudSpacesSnapshot === 'function') {
+            window.onCloudSpacesSnapshot(spacesMap);
           }
-        }, (err) => console.error("Error Firestore meta:", err.code));
+        }, (err) => console.error("Error Firestore spaces:", err.code));
 
+        // 3. Compatibilidad con datos anteriores guardados en paa_meta/config
+        onSnapshot(legacyMetaDoc, (snap) => {
+          if (snap.exists() && typeof window.onCloudLegacyMetaSnapshot === 'function') {
+            window.onCloudLegacyMetaSnapshot(snap.data());
+          }
+        }, (err) => console.error("Error Firestore legacy meta:", err.code));
+
+        // 4. Nómina y correos
         onSnapshot(rostersDoc, (snap) => {
           if (snap.exists() && typeof window.onCloudRostersSnapshot === 'function') {
             window.onCloudRostersSnapshot(snap.data());
@@ -319,8 +335,8 @@
             <span id="cloud-sync-label" class="text-[11px] sm:text-xs font-bold text-emerald-300">Guardado</span>
           </button>
 
-          <!-- Botón Guía Rápida -->
-          <button type="button" onclick="openQuickGuideModal()" class="inline-flex items-center gap-1.5 bg-brand-800 hover:bg-brand-700 text-ceeGold-400 text-xs font-bold px-2.5 sm:px-3 py-2 rounded-xl border border-brand-600 transition cursor-pointer" title="Guía rápida paso a paso">
+          <!-- Botón Guía Rápida de Uso -->
+          <button type="button" onclick="openQuickGuideModal()" class="inline-flex items-center gap-1.5 bg-brand-800 hover:bg-brand-700 text-ceeGold-400 text-xs font-bold px-2.5 sm:px-3 py-2 rounded-xl border border-brand-600 transition cursor-pointer" title="Guía rápida paso a paso para docentes">
             <i class="fa-solid fa-circle-question"></i>
             <span class="hidden sm:inline">Guía</span>
           </button>
@@ -781,7 +797,7 @@
                   <span>Mis Cursos</span>
                 </button>
               </div>
-              <button type="button" onclick="saveState(null, true, getSpaceKey()); switchTab('planilla')" class="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs sm:text-sm font-extrabold shadow-md transition cursor-pointer">
+              <button type="button" onclick="switchTab('planilla')" class="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs sm:text-sm font-extrabold shadow-md transition cursor-pointer">
                 <i class="fa-solid fa-table-cells"></i>
                 <span>Ver Planilla Oficial / PDF</span>
                 <i class="fa-solid fa-arrow-right"></i>
@@ -973,7 +989,7 @@
       </div>
     </section>
 
-    <!-- ==================== VISTA 6: DAR AVISO ==================== -->
+    <!-- ==================== VISTA 6: DAR AVISO (COMUNICACIÓN INTERNA) ==================== -->
     <section id="view-aviso" class="hidden space-y-4">
       <div class="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200 shadow-xs max-w-3xl mx-auto space-y-5">
         <div class="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
@@ -1096,8 +1112,8 @@
       </div>
       <div class="p-5 space-y-4">
         <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs text-emerald-900 space-y-1">
-          <div class="font-bold flex items-center gap-1.5"><i class="fa-solid fa-circle-check text-emerald-600"></i> Guardado automático activo</div>
-          <p class="text-[11px] text-emerald-800">Cada asistencia, plan adeudado, fecha o cierre se guarda localmente y se sincroniza automáticamente con la nube institucional en tiempo real.</p>
+          <div class="font-bold flex items-center gap-1.5"><i class="fa-solid fa-circle-check text-emerald-600"></i> Guardado automático aislado por curso</div>
+          <p class="text-[11px] text-emerald-800">Cada curso y cada estudiante se guarda en su propio documento independiente en Firestore en tiempo real.</p>
           <p class="text-[11px] font-bold text-emerald-950 pt-1" id="backup-stats-summary"></p>
         </div>
 
@@ -1204,8 +1220,8 @@
             <span>Seguimiento por clase y semáforo de contenidos</span>
           </div>
           <ul class="space-y-1 pl-8 list-disc text-slate-700">
-            <li>Hacé clic sobre un estudiante y completá <strong>Asistencia</strong>, <strong>Avance</strong> y <strong>Observación</strong> <em>(ej. "Rindió examen")</em>. Tocá <strong>Guardar</strong> debajo de la clase.</li>
-            <li><span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-bold">Rojo = Adeuda</span> · <span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">Verde = Aprobado</span> <em>(pasa a verde automáticamente al cargar nota de 6 a 10 en ese contenido).</em></li>
+            <li>Hacé clic sobre un estudiante y completá <strong>Asistencia</strong>, <strong>Avance</strong> y <strong>Observación</strong>. Tocá <strong>Guardar</strong> debajo de la clase.</li>
+            <li><span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-bold">Rojo = Adeuda</span> · <span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">Verde = Aprobado</span> <em>(pasa a verde automáticamente al cargar nota de 6 a 10).</em></li>
           </ul>
         </div>
         <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-1.5">
@@ -1214,16 +1230,7 @@
             <span>Cierres Diciembre / Febrero y Calificación Definitiva</span>
           </div>
           <p class="pl-8 text-slate-600">
-            En Diciembre cerrás con nota (<strong>6 a 10</strong>) o <strong>EP</strong> (pasa a Febrero). La <strong>Calificación Definitiva</strong> se completa sola al aprobar o al cerrar Febrero (<em>Finalizado</em> o <em>ADEUDA</em>).
-          </p>
-        </div>
-        <div class="p-3.5 rounded-2xl bg-amber-50/70 border border-amber-200 space-y-1.5">
-          <div class="font-display font-extrabold text-amber-950 text-xs sm:text-sm flex items-center gap-2">
-            <span class="w-6 h-6 rounded-lg bg-amber-600 text-white flex items-center justify-center text-xs shrink-0">4</span>
-            <span>Avisos, Planilla Oficial y Excel</span>
-          </div>
-          <p class="pl-8 text-amber-900">
-            Usá <strong>Dar Aviso</strong> para alertar a Dirección o Preceptores. Desde <strong>Planilla</strong> podés imprimir/PDF y con <strong>Descargar en Excel</strong> bajás tus cursos en <code>.xlsx</code>. Todo se guarda en la nube en tiempo real.
+            En Diciembre cerrás con nota (<strong>6 a 10</strong>) o <strong>EP</strong> (pasa a Febrero). La <strong>Calificación Definitiva</strong> se completa sola al aprobar o al cerrar Febrero.
           </p>
         </div>
       </div>
@@ -1311,7 +1318,7 @@
   <script>
     // ==================== CONSTANTES Y ESTADO GLOBAL ====================
     const INSTITUTIONAL_ACCESS_CODE = '983';
-    const LOCAL_STATE_KEY = 'paa_cee_local_state_26_27';
+    const LOCAL_STATE_KEY = 'paa_cee_local_state_26_27_v2';
     const LOCAL_ROSTERS_KEY = 'paa_cee_local_rosters_26_27';
     const GAS_URL_KEY = 'paa_cee_gas_url_26_27';
     const DEFAULT_INSTITUTIONAL_GAS_URL = 'https://script.google.com/macros/s/AKfycbw1TnAXTjHnqhwF9AiUCj_KPz5HLWdLKp1ffwaiifeutvchNxVwdMCb80Fo5W8_zAXx/exec';
@@ -1670,13 +1677,14 @@
     let pendingDeleteStudentId = null;
     let gasPushTimer = null;
 
-    // Reconstruye automáticamente las tarjetas de cursos a partir de los alumnos guardados en Firestore
+    let legacyMetaCache = { planes: {}, fechasClases: {}, courseConfigs: {} };
+    let cloudSpacesCache = {};
+
     function ensureCourseConfigsFromRecords() {
       if (!appState.courseConfigs) appState.courseConfigs = {};
       (appState.records || []).forEach(r => {
         if (!r.curso || !r.espacio) return;
         const key = `${r.curso}__${r.espacio}`;
-        if (appState.courseConfigs[key] === '__DELETED__') return;
         const recDocs = getRecordDocentes(r);
         if (!appState.courseConfigs[key]) {
           appState.courseConfigs[key] = {
@@ -1691,6 +1699,39 @@
           appState.courseConfigs[key].docentes = existingDocs;
         }
       });
+    }
+
+    function rebuildStateFromSpacesAndLegacy() {
+      const nextPlanes = {};
+      const nextFechas = {};
+      const nextConfigs = {};
+
+      Object.entries(legacyMetaCache.planes || {}).forEach(([k, v]) => {
+        if (v && v !== '__DELETED__') nextPlanes[k] = v;
+      });
+      Object.entries(legacyMetaCache.fechasClases || {}).forEach(([k, v]) => {
+        if (v && v !== '__DELETED__') nextFechas[k] = v;
+      });
+      Object.entries(legacyMetaCache.courseConfigs || {}).forEach(([k, v]) => {
+        if (v && v !== '__DELETED__') nextConfigs[k] = v;
+      });
+
+      Object.entries(cloudSpacesCache).forEach(([spaceKey, spaceDoc]) => {
+        if (!spaceDoc) return;
+        if (spaceDoc.planes) nextPlanes[spaceKey] = spaceDoc.planes;
+        if (spaceDoc.config) nextConfigs[spaceKey] = spaceDoc.config;
+        if (spaceDoc.fechas && typeof spaceDoc.fechas === 'object') {
+          Object.entries(spaceDoc.fechas).forEach(([instClase, fechaVal]) => {
+            if (fechaVal) nextFechas[`${spaceKey}__${instClase}`] = fechaVal;
+          });
+        }
+      });
+
+      appState.planes = nextPlanes;
+      appState.fechasClases = nextFechas;
+      appState.courseConfigs = nextConfigs;
+      ensureCourseConfigsFromRecords();
+      persistLocalState();
     }
 
     window.onCloudBridgeReady = function () { updateCloudSyncBadge('ok'); };
@@ -1716,30 +1757,20 @@
       if (currentTab === 'alumno') { renderStudentSelectorList(); renderStudentProfile(); }
     };
 
-    window.onCloudMetaSnapshot = function (meta) {
-      if (meta && meta.planes !== undefined) {
-        const clean = {};
-        Object.entries(meta.planes || {}).forEach(([k, v]) => {
-          if (v && v !== '__DELETED__') clean[k] = v;
-        });
-        appState.planes = clean;
-      }
-      if (meta && meta.fechasClases !== undefined) {
-        const clean = {};
-        Object.entries(meta.fechasClases || {}).forEach(([k, v]) => {
-          if (v && v !== '__DELETED__') clean[k] = v;
-        });
-        appState.fechasClases = clean;
-      }
-      if (meta && meta.courseConfigs !== undefined) {
-        const clean = {};
-        Object.entries(meta.courseConfigs || {}).forEach(([k, v]) => {
-          if (v && v !== '__DELETED__') clean[k] = v;
-        });
-        appState.courseConfigs = clean;
-      }
-      ensureCourseConfigsFromRecords();
-      persistLocalState();
+    window.onCloudSpacesSnapshot = function (spacesMap) {
+      cloudSpacesCache = spacesMap || {};
+      rebuildStateFromSpacesAndLegacy();
+      if (currentTab === 'carga') renderCargaView();
+      if (currentTab === 'planilla') renderPlanillaView();
+    };
+
+    window.onCloudLegacyMetaSnapshot = function (meta) {
+      legacyMetaCache = {
+        planes: (meta && meta.planes) || {},
+        fechasClases: (meta && meta.fechasClases) || {},
+        courseConfigs: (meta && meta.courseConfigs) || {}
+      };
+      rebuildStateFromSpacesAndLegacy();
       if (currentTab === 'carga') renderCargaView();
       if (currentTab === 'planilla') renderPlanillaView();
     };
@@ -1757,6 +1788,28 @@
       try { localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(appState)); } catch (e) {}
     }
 
+    function buildSpacePayloadForKey(spaceKey) {
+      const [curso, espacio] = spaceKey.split('__');
+      const cfg = (appState.courseConfigs && appState.courseConfigs[spaceKey]) || {
+        curso,
+        espacio,
+        docentes: loggedTeacher ? [loggedTeacher] : [],
+        createdBy: loggedTeacher || ''
+      };
+      const planesObj = (appState.planes && appState.planes[spaceKey]) || {
+        1: { titulo: 'Plan 1', items: [] }, 2: { titulo: 'Plan 2', items: [] },
+        3: { titulo: 'Plan 3', items: [] }, 4: { titulo: 'Plan 4', items: [] }
+      };
+      const fechasObj = {};
+      ['DIC', 'FEB'].forEach(inst => {
+        for (let c = 1; c <= 6; c++) {
+          const val = (appState.fechasClases && appState.fechasClases[`${spaceKey}__${inst}_${c}`]) || '';
+          fechasObj[`${inst}_${c}`] = val;
+        }
+      });
+      return { config: cfg, planes: planesObj, fechas: fechasObj };
+    }
+
     function saveState(changedRecord = null, syncRemote = true, metaScopeKey = null) {
       if (changedRecord && typeof changedRecord === 'object') {
         changedRecord.updatedAt = Date.now();
@@ -1770,25 +1823,19 @@
       if (window.__cloudBridge && window.__cloudBridge.ready) {
         updateCloudSyncBadge('saving');
         const tasks = [];
+
         if (changedRecord && typeof changedRecord === 'object') {
           tasks.push(window.__cloudBridge.saveRecord(changedRecord));
-        } else if (!metaScopeKey) {
-          appState.records.forEach(r => tasks.push(window.__cloudBridge.saveRecord(r)));
         }
 
-        const targetKey = metaScopeKey || ((selectedCurso && selectedEspacio) ? getSpaceKey() : null);
+        const targetKey = metaScopeKey
+          || (changedRecord && changedRecord.curso && changedRecord.espacio ? `${changedRecord.curso}__${changedRecord.espacio}` : null)
+          || ((selectedCurso && selectedEspacio) ? getSpaceKey() : null);
+
         if (targetKey) {
-          const patchPlanes = {};
-          if (appState.planes && appState.planes[targetKey] !== undefined) patchPlanes[targetKey] = appState.planes[targetKey];
-          const patchConfigs = {};
-          if (appState.courseConfigs && appState.courseConfigs[targetKey] !== undefined) patchConfigs[targetKey] = appState.courseConfigs[targetKey];
-          const patchFechas = {};
-          Object.entries(appState.fechasClases || {}).forEach(([fk, fv]) => {
-            if (fk.startsWith(`${targetKey}__`)) patchFechas[fk] = fv;
-          });
-          tasks.push(window.__cloudBridge.saveMeta(patchPlanes, patchFechas, patchConfigs));
-        } else {
-          tasks.push(window.__cloudBridge.saveMeta(appState.planes, appState.fechasClases, appState.courseConfigs));
+          const payload = buildSpacePayloadForKey(targetKey);
+          cloudSpacesCache[targetKey] = { spaceKey: targetKey, ...payload };
+          tasks.push(window.__cloudBridge.saveSpace(targetKey, payload));
         }
 
         Promise.all(tasks)
@@ -3105,9 +3152,8 @@
     function updateClaseFechaForPeriod(inst, claseNum, val) {
       const key = `${getSpaceKey()}__${inst}_${claseNum}`;
       if (!appState.fechasClases) appState.fechasClases = {};
-      appState.fechasClases[key] = val ? val : '__DELETED__';
+      appState.fechasClases[key] = val;
       saveState(null, true, getSpaceKey());
-      if (!val) delete appState.fechasClases[key];
       renderFechasStepEditor();
       if (currentTab === 'planilla') renderPlanillaView();
     }
@@ -3296,26 +3342,21 @@
       });
       appState.records = appState.records.filter(r => !(r.curso === targetCurso && r.espacio === targetEspacio));
 
-      if (!appState.planes) appState.planes = {};
-      if (!appState.courseConfigs) appState.courseConfigs = {};
-      if (!appState.fechasClases) appState.fechasClases = {};
+      if (appState.planes) delete appState.planes[key];
+      if (appState.courseConfigs) delete appState.courseConfigs[key];
+      if (appState.fechasClases) {
+        Object.keys(appState.fechasClases).forEach(fKey => {
+          if (fKey.startsWith(`${key}__`)) delete appState.fechasClases[fKey];
+        });
+      }
+      delete cloudSpacesCache[key];
 
-      appState.planes[key] = '__DELETED__';
-      appState.courseConfigs[key] = '__DELETED__';
-      Object.keys(appState.fechasClases).forEach(fKey => {
-        if (fKey.startsWith(`${key}__`)) appState.fechasClases[fKey] = '__DELETED__';
-      });
+      if (window.__cloudBridge && window.__cloudBridge.ready) {
+        window.__cloudBridge.deleteSpace(key);
+      }
 
       selectedCurso = ''; selectedEspacio = '';
       courseViewMode = selectedInstitutionalCourseFolder ? 'inst_folder' : 'home';
-
-      saveState(null, true, key);
-
-      delete appState.planes[key];
-      delete appState.courseConfigs[key];
-      Object.keys(appState.fechasClases).forEach(fKey => {
-        if (fKey.startsWith(`${key}__`)) delete appState.fechasClases[fKey];
-      });
       persistLocalState();
 
       renderCargaView();
